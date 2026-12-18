@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "libbili-sign"
+version = "1.0.0"
+description = "Reconstructed sign algorithm from Bilibili libbili.so"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "libbili-sign-kit contributors"}]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "unicorn", "pyelftools"]
+
+[project.scripts]
+libbili-sign = "libbili_sign.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+libbili_sign = ["bili_tables.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

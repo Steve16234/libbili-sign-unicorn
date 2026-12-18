@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>libbili.so sign 算法还原报告</title>
+<style>
+:root{--fg:#1f2328;--bg:#fff;--muted:#57606a;--line:#d0d7de;--code:#f6f8fa;--accent:#0969da}
+@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--bg:#0d1117;--muted:#8b949e;--line:#30363d;--code:#161b22;--accent:#58a6ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+ font:16px/1.75 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:920px;margin:0 auto;padding:56px 28px 96px}
+h1{font-size:1.9em;border-bottom:2px solid var(--line);padding-bottom:.4em;margin-top:0}
+h2{font-size:1.35em;margin-top:2.2em;border-bottom:1px solid var(--line);padding-bottom:.3em}
+h3{font-size:1.1em;margin-top:1.8em;color:var(--accent)}
+blockquote{margin:1.2em 0;padding:.6em 1em;border-left:4px solid var(--line);color:var(--muted);background:var(--code)}
+code{background:var(--code);padding:.15em .4em;border-radius:5px;font-size:.88em;
+ font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow-x:auto;border:1px solid var(--line)}
+pre code{background:none;padding:0;font-size:.85em;line-height:1.6}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.93em;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:7px 11px;text-align:left;vertical-align:top}
+th{background:var(--code);font-weight:600}
+tr:nth-child(2n) td{background:color-mix(in srgb,var(--code) 55%,transparent)}
+hr{border:0;border-top:1px solid var(--line);margin:2.4em 0}
+a{color:var(--accent)}
+strong{font-weight:650}
+</style></head><body><main>
+<h1 id="libbiliso-sign">libbili.so <code>sign</code> 算法还原报告</h1>
+<blockquote>
+<p>对象：哔哩哔哩 Android 客户端 <code>lib/arm64-v8a/libbili.so</code>
+样本：834 760 字节，SHA256 <code>8e89db7d5a78e06ea97873734521e75ea80c0c925890953ba400bc397a79bf18</code>
+方法：IDA 静态分析 + Unicorn aarch64 模拟执行，全流程可复现
+说明：本文只讨论"算法怎么算"，不涉及绕过风控或批量抓取</p>
+</blockquote>
+<hr />
+<h2 id="0-tldr">0. 结论先行（TL;DR）</h2>
+<ol>
+<li>Java 侧 <code>LibBili.s(SortedMap)</code> 是签名入口，等价于 native 的 <code>so(map, 0, 0)</code>。</li>
+<li>签名公式：</li>
+</ol>
+<p><code>sign = MD5( rawParams + "%08x%08x%08x%08x" % key ).hex()      // 32 位小写</code></p>
+<ul>
+<li><code>rawParams</code>：Java 侧 <code>TreeMap</code> 拼出的排序 query，<strong>不含 <code>sign</code> 本身</strong></li>
+<li><code>key</code>：按 <code>appkey</code> 查表得到的 4 个 <strong>小端 u32</strong>
+3. <code>s()</code> 走 <code>names_d85c0</code> + <code>keys_c0cc0</code> 这对表；<code>t1 == 1</code> 时切到 <code>names_d8528</code> + <code>keys_c0b90</code>；<code>t2</code> 无关。
+4. 库是 OLLVM 混淆（控制流平坦化 + 不透明谓词 + 数据加密），583 个函数里 173 个带 CFF 特征；<code>.data</code> 有 9 345 字节被 45 个 <code>.datadiv_decode</code> 函数在 <code>init_array</code> 里解密。</li>
+</ul>
+<hr />
+<h2 id="1">1. 样本与总体链路</h2>
+<pre><code>Java: LibBili.s(TreeMap)
+  │
+  ├─ 0x9050 (thunk)  MOV X1, X2 ; B loc_1629C
+  │     └─ 0x1629C   MOV W2,#0 ; MOV W3,#0 ; B 0x162A8      ← t1 = t2 = 0
+  │
+  └─ 0x162A8  so(map, t1, t2)
+       ├─ sub_155A4(env)                初始化检查，失败抛 ClassNotFoundException
+       ├─ map == NULL                   → NullPointerException(&quot;Null params!&quot;)
+       ├─ sub_BA3A8(env, map)           map 为空 → return new SignedQuery()
+       ├─ map.get(&quot;appkey&quot;)             → 16 位 hex 字符串
+       ├─ sub_17B20(env, map)           map.put(&lt;ts&gt;, sprintf(&lt;time 格式&gt;, time(NULL)))
+       ├─ sub_17DE4(env, map)           CallStaticObjectMethod → Java 侧拼出 rawParams
+       ├─ sub_18188(appkey, t1, t2)     strcmp 查 19 项名字表 → idx（失败 -1）
+       ├─ sub_1605C(t1, t2)             选密钥表
+       ├─ key = tab[idx], tab[idx+19], tab[idx+38], tab[idx+57]
+       ├─ sub_18FF0(out, rawParams, len, key)      ← MD5
+       └─ NewObject(SignedQuery, ctor, rawParams, sign)
+</code></pre>
+<p><code>SignedQuery</code> 的两个字段（Java 侧）就是 <code>rawParams</code> 与 <code>sign</code>。</p>
+<hr />
+<h2 id="2">2. 工具链</h2>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>IDA Pro 9.5 + ida-domain (MCP)</td>
+<td>反编译、CFG、JNI 表定位、重命名</td>
+</tr>
+<tr>
+<td>uv / Python 3.12</td>
+<td>跑脚本、装依赖</td>
+</tr>
+<tr>
+<td>Unicorn (ARM64)</td>
+<td>模拟 <code>.datadiv_decode</code>、MD5 包装函数、表选择函数</td>
+</tr>
+<tr>
+<td>pyelftools</td>
+<td>解析 PT_LOAD / 重定位</td>
+</tr>
+<tr>
+<td>自写小解释器（IDA Python）</td>
+<td>走 dispatcher，做状态解析</td>
+</tr>
+</tbody>
+</table>
+<p>前置坑（与本课题无关但会挡路）：</p>
+<ul>
+<li>机器上原本没有 <code>uvx</code>，用 Astral 官方脚本安装；<code>uvx</code> 默认拉的 CPython 3.15 编不出 <code>zstandard</code> 的 wheel，需要 <code>--python 3.12</code>。</li>
+<li>IDA 的 <code>Python3TargetDLL</code> 未配置时 <code>idat</code> 启动即失败；本机用 <code>idapyswitch -s Q:\Python314\python3.dll</code> 指过去。</li>
+<li><strong>不要</strong>把全库反编译放在 IDA GUI 主线程上跑（583 个函数会卡死界面），批量分析建议开 headless worker 或严格限时。</li>
+</ul>
+<hr />
+<h2 id="3">3. 混淆形态</h2>
+<h3 id="31-cff">3.1 控制流平坦化（CFF）</h3>
+<p>典型函数骨架（实际反编译输出）：</p>
+<pre><code class="language-c">v3 = -196911161;                 // 状态变量初值
+while (1) {
+  while (1) {
+    if (v3 &gt; 408283011) break;
+    if (v3 &gt; -846529530) {
+      if (v3 &lt;= -440778619) {
+        switch (v3) { case -846529529: goto LABEL_2; ... }
+      }
+      ...
+</code></pre>
+<p>dispatcher 是<strong>二分查找树</strong>而不是一次 switch，比较对象是寄存器里的常量：</p>
+<pre><code class="language-asm">0x1635c  MOV   W8, W9            ; W9 = 状态
+0x16360  CMP   W8, W23           ; W23 = 0xFEC4745E
+0x16364  B.GT  loc_163E0
+</code></pre>
+<h3 id="32">3.2 不透明谓词</h3>
+<pre><code class="language-c">v26 = ((((x.70 - 1) * x.70) ^ 0xFFFFFFFE) &amp; ((x.70 - 1) * x.70)) != 0;
+if ( ((y.71 &gt; 9) ^ v26 | (y.71 &lt;= 9 &amp;&amp; !v26)) != 0 ) ...
+</code></pre>
+<p><code>(x-1)*x</code> 恒为偶数，低比特恒 0，因此谓词恒真/恒假；<code>x.70</code>、<code>y.71</code> 是 <code>.data</code> 里的全局，配合 <code>TST</code>/<code>CSET</code> 生成 <code>_BOOL4</code> 型临时变量。</p>
+<h3 id="33">3.3 数据加密</h3>
+<p><code>.init_array</code>（<code>0xD6EB8</code>–<code>0xD7028</code>）里挂了 <strong>45 个</strong> <code>.datadiv_decode*</code> 函数，把 <code>.data</code> 的 9 345 字节在加载时解密。字符串常量（类名、签名、appkey、密钥、格式化串）全部是密文。</p>
+<h3 id="34">3.4 量化</h3>
+<p>用「大立即数」作代理指标（状态常量都是 ±10⁹ 级），扫描 583 个函数只需 0.74 秒：</p>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>大小</th>
+<th>大立即数</th>
+<th>条件跳转</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sub_693F8</code></td>
+<td>157 KB</td>
+<td>5190</td>
+<td>205</td>
+</tr>
+<tr>
+<td><code>sub_A71C</code></td>
+<td>21 KB</td>
+<td>610</td>
+<td>3</td>
+</tr>
+<tr>
+<td><code>sub_96A44</code></td>
+<td>12.8 KB</td>
+<td>466</td>
+<td>5</td>
+</tr>
+<tr>
+<td><code>sub_54214</code></td>
+<td>13 KB</td>
+<td>396</td>
+<td>8</td>
+</tr>
+</tbody>
+</table>
+<p>共 <strong>173/583</strong> 个函数带 CFF 特征。</p>
+<hr />
+<h2 id="4-unicorn">4. 数据解密（Unicorn 模拟）</h2>
+<h3 id="41">4.1 为什么不能硬读</h3>
+<p>解密函数是<strong>完全展开的直线代码</strong>——逐字节 <code>STRB</code>、32 字节一组用 SIMD 拼：</p>
+<pre><code class="language-asm">0xa330  LDP   Q3, Q4, [X6]        ; 取 32 字节
+0xa33c  MVN   V7.16B, V3.16B
+0xa344  BSL   V1.16B, V7.16B, V3.16B
+0xa34c  EOR   V1.16B, V1.16B, V2.16B
+0xa358  STP   Q1, Q2, [X6]        ; 写回 32 字节
+</code></pre>
+<p>没有循环、没有可读的密钥数组，静态还原成本极高。直接模拟执行最快。</p>
+<h3 id="42">4.2 三个必须处理的细节</h3>
+<ol>
+<li>
+<p><strong><code>p_offset != p_vaddr</code></strong>
+   第二个 PT_LOAD：<code>p_offset = 0xC6EB8</code>，<code>p_vaddr = 0xD6EB8</code>，差 0x1000。按 vaddr 写内存，数据要取文件里对应段的内容。</p>
+</li>
+<li>
+<p><strong><code>.init_array</code> 在文件里全是 0</strong>
+   靠 <code>R_AARCH64_ABS64</code>（type 257）重定位填充，值来自符号表 <code>st_value</code>，不是 addend。
+   （<code>R_AARCH64_RELATIVE</code> 是 1027，值才取 addend。）</p>
+</li>
+<li>
+<p><strong>PLT 索引</strong>
+   import 桩地址是 <code>0x7FC0 + 16*i</code>（i 为 <code>.rela.plt</code> 中的序号），不是 <code>0x7FA0 + 16*(i+1)</code>；用 <code>printf@0x8010</code>、<code>memset@0x83D0</code> 反查可确认。</p>
+</li>
+</ol>
+<h3 id="43">4.3 结果</h3>
+<pre><code>init_array entries: 45
+ran ok=45 failed=0
+changed ranges: 501
+changed bytes: 9345
+</code></pre>
+<p>解出来的字符串（节选）：</p>
+<pre><code>0xd8150  com/bilibili/nativelibrary/LibBili
+0xd8180  (Ljava/lang/String;)Ljava/lang/String;
+0xd8780  appkey
+0xd8844  %08x
+0xd8850  android / android_i / android_b / android_tv / biliLink_Android ...
+0xd89c0  57263273bc6b67f6  8e16697a1b4f8121  7d336ec01856996b ...
+0xd83b0  /proc/self/cmdline    0xd83d0  /proc/self/maps
+0xd83f0  META-INF/CERT.RSA     0xd8470  0123456789ABCDEF
+</code></pre>
+<p>（<code>/proc/self/maps</code>、<code>CERT.RSA</code> 说明另有反调试/签名校验逻辑，不在本文范围。）</p>
+<hr />
+<h2 id="5-jni">5. JNI 注册表还原</h2>
+<p><code>JNI_OnLoad</code> 里 <code>(*(*env + 48))(env, &amp;xmmword_D8150)</code> 一开始被我误判成 <code>RegisterNatives</code>，实际上是 <strong><code>FindClass</code></strong>（offset 48，字符串 <code>com/bilibili/nativelibrary/LibBili</code>）。真正的表在 <code>.data</code> 的 <code>0xD8010</code>，标准 <code>JNINativeMethod{char* name; char* sig; void* fn;}</code>，24 字节一项：</p>
+<table>
+<thead>
+<tr>
+<th>名称</th>
+<th>签名</th>
+<th>thunk</th>
+<th>实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>a</code></td>
+<td><code>(Ljava/lang/String;)Ljava/lang/String;</code></td>
+<td>0x9030</td>
+<td>0x19CA4</td>
+</tr>
+<tr>
+<td><code>ao</code></td>
+<td><code>(Ljava/lang/String;II)Ljava/lang/String;</code></td>
+<td>0x9038</td>
+<td>0x19E44</td>
+</tr>
+<tr>
+<td><code>b</code></td>
+<td><code>(Ljava/lang/String;)Ljavax/crypto/spec/IvParameterSpec;</code></td>
+<td>0x9048</td>
+<td>0x19324</td>
+</tr>
+<tr>
+<td><code>s</code></td>
+<td><code>(Ljava/util/SortedMap;)Lcom/bilibili/nativelibrary/SignedQuery;</code></td>
+<td>0x9050</td>
+<td>0x1629C → 0x162A8</td>
+</tr>
+<tr>
+<td><code>so</code></td>
+<td><code>(Ljava/util/SortedMap;II)...SignedQuery;</code></td>
+<td>0x9058</td>
+<td>0x162A8</td>
+</tr>
+<tr>
+<td><code>so</code></td>
+<td><code>(Ljava/util/SortedMap;[B)...SignedQuery;</code></td>
+<td>0x9068</td>
+<td>0x16CE8</td>
+</tr>
+<tr>
+<td><code>getCpuCount</code></td>
+<td><code>()I</code></td>
+<td>0x9074</td>
+<td><code>android_getCpuCount</code></td>
+</tr>
+<tr>
+<td><code>getCpuId</code></td>
+<td><code>()I</code></td>
+<td>0x9078</td>
+<td><code>return -1</code></td>
+</tr>
+<tr>
+<td><code>d</code></td>
+<td><code>(JLcom/bilibili/nativelibrary/Rt;)V</code></td>
+<td>0x9080</td>
+<td>自身（CFF）</td>
+</tr>
+<tr>
+<td><code>dp</code></td>
+<td><code>(Z)[B</code></td>
+<td>0x9228</td>
+<td>0x1DC00</td>
+</tr>
+<tr>
+<td><code>st</code></td>
+<td><code>([BLjava/util/SortedMap;Ljava/lang/String;)[B</code></td>
+<td>0x9230</td>
+<td>自身</td>
+</tr>
+</tbody>
+</table>
+<p>已在 IDA 中按 Java 方法名重命名（<code>Java_com_bilibili_nativelibrary_LibBili_*</code>）。</p>
+<blockquote>
+<p>注意 <code>s</code> 与 <code>so</code> 共用同一个实现：<code>s</code> 的 thunk 先 <code>MOV X1, X2</code>（把 map 挪到第二个参数），再进 12 字节的桩：</p>
+</blockquote>
+<pre><code class="language-asm">0x1629c  MOV  W2, WZR
+0x162a0  MOV  W3, WZR
+0x162a4  B    LibBili_so_II_impl
+</code></pre>
+<p>即 <strong><code>s(map) ≡ so(map, 0, 0)</code></strong>。</p>
+<hr />
+<h2 id="6-sign">6. sign 算法</h2>
+<h3 id="61-md5-sub_18ff00x18ff0">6.1 MD5 管道（<code>sub_18FF0</code>，0x18FF0）</h3>
+<pre><code class="language-c">void sub_18FF0(char *out, char *data, uint32 len, uint32 *key)
+{
+    char ctx[88];
+    memset(ctx, 0, 88);
+    sub_FFAC(ctx);                    // md5_init
+    sub_FFC0(ctx, data, len);         // update #1：rawParams
+
+    for (int i = 0; i &lt; 4; i++) {     // update #2..#5：每轮 8 字节
+        sprintf(buf, &quot;%08x&quot;, key[i]);
+        sub_FFC0(ctx, buf, 8);
+    }
+
+    sub_12DD0(digest, ctx);           // md5_final → 16 字节
+    for (int i = 0; i &lt; 16; i++)
+        sprintf(out + 2*i, &quot;%02x&quot;, digest[i]);   // 32 位小写 hex
+}
+</code></pre>
+<p>MD5 的证据：<code>sub_FFAC</code> 把 <code>xmmword_C0A50</code> 写进上下文，内容正是
+<code>0x67452301 / 0xefcdab89 / 0x98badcfe / 0x10325476</code>。</p>
+<h3 id="62">6.2 密钥取值（汇编为准）</h3>
+<pre><code class="language-asm">0x16778  BL   sub_1605C            ; tab = 选中的密钥表
+0x1677c  LDRSW X8, [SP,var_94]     ; idx
+0x16784  ADD  X8, X0, X8,LSL#2     ; tab + idx*4
+0x16788  LDR  W9, [X8]             ; key[0]
+0x16794  LDR  W9, [X8,#0x4C]       ; key[1]  = +19 dword
+0x167a0  LDR  W9, [X8,#0x98]       ; key[2]  = +38 dword
+0x167ac  LDR  W9, [X8,#0xE4]       ; key[3]  = +57 dword
+</code></pre>
+<p>⚠️ 反编译器把这里显示成 <code>p[1] = v27[19]</code>（把 <code>int*</code> 误判成 <code>char*</code>），照抄会算错。</p>
+<h3 id="63-08x">6.3 <code>%08x</code> 的小端陷阱</h3>
+<p><code>key[i]</code> 是按小端加载的 u32，<code>%08x</code> 打印的是数值，所以<strong>每 4 字节在十六进制里是反序的</strong>：</p>
+<pre><code>内存:  48 8e 48 a0 | b7 03 dd f5 | ...
+u32:   0xA0488E48    0xF5DD03B7
+打印:  a0488e48      f5dd03b7
+</code></pre>
+<p>等价写法（有原始 16 字节 <code>raw</code> 时）：</p>
+<pre><code class="language-python">hex32 = &quot;&quot;.join(raw[4*i:4*i+4][::-1].hex() for i in range(4))
+# 或
+key = [int.from_bytes(raw[4*i:4*i+4], &quot;little&quot;) for i in range(4)]
+hex32 = &quot;&quot;.join(f&quot;{k:08x}&quot; for k in key)
+</code></pre>
+<p>直接 <code>raw.hex()</code> 会得到 <code>488e48a0...</code>，与 native 不一致。</p>
+<h3 id="64">6.4 表结构</h3>
+<p>三张名字表（各 19 项）：</p>
+<table>
+<thead>
+<tr>
+<th>表地址</th>
+<th>选择条件</th>
+<th>[0]</th>
+<th>[1]</th>
+<th>[2]</th>
+<th>[3..17]</th>
+<th>[18]</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0xD8490</code></td>
+<td>本版本不可达</td>
+<td>57263273bc6b67f6</td>
+<td>8e16697a1b4f8121</td>
+<td>7d336ec01856996b</td>
+<td>共用</td>
+<td>= [4]</td>
+</tr>
+<tr>
+<td><code>0xD8528</code></td>
+<td><code>t1 == 1</code></td>
+<td>783bbb7264451d82</td>
+<td>ae57252b0c09105d</td>
+<td>191c3b6b975af184</td>
+<td>共用</td>
+<td>= [4]</td>
+</tr>
+<tr>
+<td><code>0xD85C0</code></td>
+<td>否则（<code>s()</code>）</td>
+<td><strong>1d8b6e7d45233436</strong></td>
+<td>bb3101000e232e27</td>
+<td>07da50c9a0bf829f</td>
+<td>共用</td>
+<td>= [4]</td>
+</tr>
+</tbody>
+</table>
+<p>三张密钥表（各 19 项 × 4 个 u32）：<code>0xC0A60</code> / <code>0xC0B90</code> / <code>0xC0CC0</code>，取法与上节一致。</p>
+<ul>
+<li>三张表只有下标 0–2 不同，3–17 完全共享，18 是 4 的副本；</li>
+<li>密钥表的 18 与 4 也相同；</li>
+<li><code>t2</code> 对选择<strong>没有影响</strong>；<code>names_d8490</code> + <code>keys_c0a60</code> 这一对在本版本不可达（旧版遗留）。</li>
+</ul>
+<p><code>sub_15C10</code>（名字）与 <code>sub_1605C</code>（密钥）都只判断 <code>t1 == 1</code>。用 Unicorn 直接调这两个函数实测：</p>
+<pre><code>t1 t2 | names        | keys
+ 0  0 | names_d85c0  | keys_c0cc0     ← s(map)
+ 0  1 | names_d85c0  | keys_c0cc0
+ 1  0 | names_d8528  | keys_c0b90
+ 1  1 | names_d8528  | keys_c0b90
+</code></pre>
+<hr />
+<h2 id="7-http">7. 在 HTTP 包里的位置</h2>
+<p><code>so()</code> 返回的是 <code>SignedQuery(rawParams, sign)</code> <strong>两个独立字符串</strong>，而哈希输入只包含 <code>rawParams</code>，因此 <code>sign</code> 必然是调用方追加的独立参数：</p>
+<pre><code>GET /x/v2/feed/index?access_key=…&amp;appkey=1d8b6e7d45233436&amp;build=…
+    &amp;mobi_app=android&amp;ts=1786939135&amp;sign=b9798bbb…
+    └──────────── 参与 MD5（按 key 字典序）────────────┘└ 不参与 ─┘
+</code></pre>
+<ul>
+<li><code>sign</code> 自身不参与计算；</li>
+<li>GET 时在 query 里，POST 表单时在 body 里，都在末尾；</li>
+<li>参与签名的只有 <code>rawParams</code>，<strong>拼接用的 <code>&amp;</code>、<code>=</code> 以及 URL 编码规则由 Java 侧决定</strong>（本文未覆盖）。</li>
+</ul>
+<hr />
+<h2 id="8">8. 复现</h2>
+<h3 id="81">8.1 最小实现</h3>
+<pre><code class="language-python">import hashlib, json
+
+T = json.load(open(&quot;bili_tables.json&quot;, encoding=&quot;utf-8&quot;))
+NAMES, KEYS = T[&quot;names&quot;], T[&quot;keys&quot;]
+
+def sign(raw_params: str, appkey: str, variant: str = &quot;s&quot;) -&gt; str:
+    nt, kt = {&quot;s&quot;: (&quot;names_d85c0&quot;, &quot;keys_c0cc0&quot;),
+              &quot;t1&quot;: (&quot;names_d8528&quot;, &quot;keys_c0b90&quot;)}[variant]
+    idx = NAMES[nt].index(appkey)
+    key = KEYS[kt][idx]
+    data = raw_params + &quot;&quot;.join(f&quot;{k &amp; 0xffffffff:08x}&quot; for k in key)
+    return hashlib.md5(data.encode()).hexdigest()
+</code></pre>
+<h3 id="82-appkey">8.2 算例（与看雪文中 appkey 一致）</h3>
+<pre><code>appkey : 1d8b6e7d45233436 → names_d85c0[0]
+key    : 560c52cc d288fed0 45859ed1 8bffd973
+raw    : appkey=1d8b6e7d45233436&amp;build=8000200&amp;mobi_app=android&amp;ts=1786939135
+输入   : &lt;raw&gt;560c52ccd288fed045859ed18bffd973
+sign   : b9798bbbb843f8a6d5f294cc51d53ed8
+</code></pre>
+<h3 id="83">8.3 验证手段</h3>
+<ul>
+<li><strong>MD5 管道</strong>：把 <code>sub_18FF0</code> 单独放进 Unicorn 执行（stub 掉 <code>memset/memcpy/sprintf</code>），与 <code>hashlib</code> 对拍，输出逐字节一致；</li>
+<li><strong>表选择</strong>：直接调 <code>sub_15C10</code> / <code>sub_1605C</code> 读返回值；</li>
+<li><strong>数据解密</strong>：跑完 45 个 decoder 后 diff 内存镜像，看变化范围；</li>
+<li><strong>版本一致性</strong>：APK 内 <code>lib/arm64-v8a/libbili.so</code> 与样本 SHA256 相同，结论可直接套用。</li>
+</ul>
+<hr />
+<h2 id="9">9. 踩坑清单（建议照着走）</h2>
+<ol>
+<li>别在 IDA GUI 主线程跑全库反编译（583 个函数直接把界面卡死）。</li>
+<li><code>.init_array</code> 在文件里是 0，必须做 <code>ABS64</code> 重定位才能拿到函数指针。</li>
+<li><code>p_offset != p_vaddr</code> 的段要按 vaddr 写、按 offset 读。</li>
+<li>PLT 索引是 <code>0x7FC0 + 16*i</code>，错 16 字节就会调用到隔壁 import。</li>
+<li>反编译器的 <code>int*</code>/<code>char*</code> 推断不可信，跨 19 dword 的取值要看汇编。</li>
+<li><code>%08x</code> 打印的是数值，小端加载会反转每组 4 字节。</li>
+<li>先用「大立即数」做 0.74 秒的粗筛，再决定要不要反编译，别一上来就全量。</li>
+<li>自洽的验证不等于正确的验证：早期我用 <code>tab[0..3]</code> 当密钥，MD5 对拍也"通过"，但那是自己跟自己对；真正的取法要到汇编里确认。</li>
+</ol>
+<hr />
+<h2 id="10">10. 未覆盖 / 待验证</h2>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>真实包对拍</td>
+<td>缺一条带 <code>sign</code> 的线上请求，验证 <code>rawParams</code> 的排序与编码规则</td>
+</tr>
+<tr>
+<td>Java 侧组包</td>
+<td><code>sub_17DE4</code> 回调 <code>CallStaticObjectMethod</code>，排序/URL encode 在 APK 里，未展开</td>
+</tr>
+<tr>
+<td><code>ts</code> 常量</td>
+<td><code>0xD8CB4</code> / <code>0xD8CB8</code> 所在区域未被 45 个 decoder 覆盖，推测为 <code>ts</code> 与 <code>%lld</code>，未实证</td>
+</tr>
+<tr>
+<td>其它 native</td>
+<td><code>a</code> / <code>ao</code> / <code>b</code> / <code>dp</code> / <code>st</code> 仅定位未还原</td>
+</tr>
+<tr>
+<td>反调试</td>
+<td><code>/proc/self/maps</code>、<code>CERT.RSA</code> 相关逻辑未分析</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="11">11. 免责声明</h2>
+<p>本文为二进制静态分析的学习记录，样本与结论仅用于安全研究与协议兼容性分析。不提供完整的线上调用工具，不涉及绕过风控、批量采集或商业牟利；沿用此类结论时请自行确认所在司法辖区法律与平台服务条款的边界。</p>
+</main></body></html>
